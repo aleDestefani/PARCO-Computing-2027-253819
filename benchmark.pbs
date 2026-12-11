@@ -1,0 +1,127 @@
+
+#!/bin/bash
+#PBS -N triangle_bench
+#PBS -q shortCPUQ
+#PBS -l select=1:ncpus=96
+#PBS -l walltime=00:30:00
+#PBS -o benchmark_job.out
+#PBS -e benchmark_job.err
+
+cd "$PBS_O_WORKDIR" || exit 1
+
+# Dataset passato con qsub, Facebook come valore predefinito
+DATASET=${DATASET:-facebook_combined.txt}
+
+module load GCC/13.3.0
+
+# Compilazione
+gcc -O3 -fopenmp parallelTriaCounting.c -o triangles || exit 1
+
+export OMP_DYNAMIC=FALSE
+export OMP_PLACES=cores
+export OMP_PROC_BIND=close
+
+THREADS="1 2 4 8 16 32 48 64 96"
+REPETITIONS=5
+
+# File distinti per ogni dataset
+NAME=$(basename "$DATASET" .txt)
+RAW="benchmark_${NAME}_raw.txt"
+SUMMARY="benchmark_${NAME}_medians.txt"
+
+TMP="benchmark_tmp_${NAME}"
+mkdir -p "$TMP"
+
+: > "$RAW"
+: > "$SUMMARY"
+
+echo "Dataset: $DATASET" >> "$RAW"
+echo "Avvio benchmark: $(date)" >> "$RAW"
+
+# Calcolo della mediana
+median() {
+    sort -n "$1" | awk '
+    { a[NR]=$1 }
+    END {
+        if (NR == 0) exit 1
+        if (NR%2==1)
+            printf "%.9f", a[(NR+1)/2]
+        else
+            printf "%.9f", (a[NR/2]+a[NR/2+1])/2
+    }'
+}
+
+for p in $THREADS; do
+    echo "Testing $p threads..."
+    export OMP_NUM_THREADS=$p
+
+    : > "$TMP/merge_seq"
+    : > "$TMP/merge_par"
+    : > "$TMP/binary_seq"
+    : > "$TMP/binary_par"
+
+    for r in $(seq 1 $REPETITIONS); do
+        echo "  Run $r/$REPETITIONS"
+
+        ./triangles "$DATASET" > "$TMP/run.txt" || exit 1
+
+        # Controllo di correttezza
+        if ! grep -q "Correctness check: OK" "$TMP/run.txt"; then
+            echo "ERRORE: controllo di correttezza fallito!"
+            cat "$TMP/run.txt"
+            exit 1
+        fi
+
+        {
+            echo "===== THREADS=$p RUN=$r ====="
+            cat "$TMP/run.txt"
+        } >> "$RAW"
+
+        # Estrazione dei tempi
+        read -r mp ms bs bp < <(
+            awk '
+            /Execution time:/ {
+                n++
+                if (n==1) mp=$3
+                if (n==2) ms=$3
+            }
+            /Binary Search execution time:/ {bs=$5}
+            /Binary Search Parallel time:/ {bp=$5}
+            END {
+                if (n<2 || bs=="" || bp=="") exit 1
+                print mp, ms, bs, bp
+            }' "$TMP/run.txt"
+        ) || {
+            echo "ERRORE: impossibile estrarre i tempi."
+            cat "$TMP/run.txt"
+            exit 1
+        }
+
+        echo "$mp" >> "$TMP/merge_par"
+        echo "$ms" >> "$TMP/merge_seq"
+        echo "$bs" >> "$TMP/binary_seq"
+        echo "$bp" >> "$TMP/binary_par"
+    done
+
+    M_MS=$(median "$TMP/merge_seq") || exit 1
+    M_MP=$(median "$TMP/merge_par") || exit 1
+    M_BS=$(median "$TMP/binary_seq") || exit 1
+    M_BP=$(median "$TMP/binary_par") || exit 1
+
+    printf "%s %s %s %s %s\n" \
+        "$p" "$M_MS" "$M_MP" "$M_BS" "$M_BP" >> "$SUMMARY"
+done
+
+echo ""
+echo "========== MEDIANE: $DATASET =========="
+printf "%-10s %-16s %-16s %-16s %-16s\n" \
+    "Threads" "Merge_seq" "Merge_par" "Binary_seq" "Binary_par"
+
+awk '{
+    printf "%-10s %-16s %-16s %-16s %-16s\n", $1,$2,$3,$4,$5
+}' "$SUMMARY"
+
+echo ""
+echo "Benchmark completato: $(date)"
+echo "Risultati grezzi: $RAW"
+echo "Mediane: $SUMMARY"
