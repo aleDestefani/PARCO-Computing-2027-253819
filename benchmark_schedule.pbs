@@ -1,0 +1,121 @@
+#!/bin/bash
+#PBS -N triangle_sched
+#PBS -q shortCPUQ
+#PBS -l select=1:ncpus=96
+#PBS -l walltime=00:30:00
+#PBS -o schedule_job.out
+#PBS -e schedule_job.err
+
+cd "$PBS_O_WORKDIR" || exit 1
+
+DATASET="com-youtube.ungraph.txt"
+
+module load GCC/13.3.0
+gcc -O3 -fopenmp parallelTriaCounting.c -o triangles || exit 1
+
+export OMP_DYNAMIC=FALSE
+export OMP_PLACES=cores
+export OMP_PROC_BIND=close
+
+THREADS="1 2 4 8 16 32 48 64 96"
+REPETITIONS=10
+SCHEDULES="static dynamic,1"
+
+NAME=$(basename "$DATASET" .txt)
+TMP="schedule_tmp_${NAME}"
+mkdir -p "$TMP"
+
+median() {
+    sort -n "$1" | awk '
+    { a[NR]=$1 }
+    END {
+        if (NR==0) exit 1
+        if (NR%2) printf "%.9f",a[(NR+1)/2]
+        else printf "%.9f",(a[NR/2]+a[NR/2+1])/2
+    }'
+}
+
+p90() {
+    sort -n "$1" | awk '
+    { a[NR]=$1 }
+    END {
+        if (NR==0) exit 1
+        i=int(0.9*NR)
+        if (i<0.9*NR) i++
+        if (i<1) i=1
+        printf "%.9f",a[i]
+    }'
+}
+
+for sched in $SCHEDULES; do
+    TAG=$(echo "$sched" | tr ',' '_')
+    RAW="schedule_${NAME}_${TAG}_raw.txt"
+    SUMMARY="schedule_${NAME}_${TAG}_summary.txt"
+    PERCENTILE="schedule_${NAME}_${TAG}_p90.txt"
+
+    : > "$RAW"
+    : > "$SUMMARY"
+    : > "$PERCENTILE"
+
+    echo "Scheduling: $sched" >> "$RAW"
+
+    export OMP_SCHEDULE="$sched"
+
+    for p in $THREADS; do
+        echo "Schedule=$sched Threads=$p"
+        export OMP_NUM_THREADS=$p
+
+        : > "$TMP/merge_par"
+        : > "$TMP/binary_par"
+
+        # Warm-up: esecuzione non conteggiata
+        ./triangles "$DATASET" > "$TMP/warmup.txt" || exit 1
+        grep -q "Correctness check: OK" "$TMP/warmup.txt" || exit 1
+
+        for r in $(seq 1 $REPETITIONS); do
+            ./triangles "$DATASET" > "$TMP/run.txt" || exit 1
+
+            if ! grep -q "Correctness check: OK" "$TMP/run.txt"; then
+                echo "Errore di correttezza!"
+                cat "$TMP/run.txt"
+                exit 1
+            fi
+
+            {
+                echo "===== SCHEDULE=$sched THREADS=$p RUN=$r ====="
+                cat "$TMP/run.txt"
+            } >> "$RAW"
+
+            read -r mp bp < <(
+                awk '
+                /Execution time:/ {
+                    n++
+                    if(n==1) mp=$3
+                }
+                /Binary Search Parallel time:/ {bp=$5}
+                END {
+                    if(n<1 || bp=="") exit 1
+                    print mp,bp
+                }' "$TMP/run.txt"
+            ) || exit 1
+
+            echo "$mp" >> "$TMP/merge_par"
+            echo "$bp" >> "$TMP/binary_par"
+        done
+
+        M_MP=$(median "$TMP/merge_par") || exit 1
+        M_BP=$(median "$TMP/binary_par") || exit 1
+        P_MP=$(p90 "$TMP/merge_par") || exit 1
+        P_BP=$(p90 "$TMP/binary_par") || exit 1
+
+        printf "%s %s %s\n" "$p" "$M_MP" "$M_BP" >> "$SUMMARY"
+        printf "%s %s %s\n" "$p" "$P_MP" "$P_BP" >> "$PERCENTILE"
+    done
+
+    echo "Mediane ($sched):"
+    cat "$SUMMARY"
+    echo "90 percentile ($sched):"
+    cat "$PERCENTILE"
+done
+
+echo "Benchmark scheduling completato: $(date)"
